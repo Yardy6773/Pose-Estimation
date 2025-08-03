@@ -1,0 +1,408 @@
+import cv2
+import numpy as np
+import json
+import csv
+import matplotlib.pyplot as plt
+
+# ------------------------------------------------------------------
+# Helper function: putTextMultiLine
+# Draws multiline text on an image by splitting the text by newline.
+# ------------------------------------------------------------------
+def putTextMultiLine(img, text, org, font, fontScale, color, thickness, lineType=cv2.LINE_AA):
+    x, y0 = org
+    # Adjust line spacing as needed
+    line_height = int(30 * fontScale)
+    for line in text.split("\n"):
+        cv2.putText(img, line, (x, y0), font, fontScale, color, thickness, lineType)
+        y0 += line_height
+    return img
+
+# ====================================================
+# CONFIGURATION SECTION
+# ----------------------------------------------------
+# Video source selection: "video" for a saved video file or "webcam" for the integrated webcam.
+# ----------------------------------------------------
+VIDEO_SOURCE = "video"  # Change to "webcam" for integrated webcam usage.
+
+if VIDEO_SOURCE == "webcam":
+    cap = cv2.VideoCapture(0)
+    params_file = "camera_params_webcam.json"
+    print("Using integrated webcam with parameters from:", params_file)
+else:
+    video_path = "MultiDirectionGoPro.mp4"
+    cap = cv2.VideoCapture(video_path)
+    params_file = "camera_params.json"
+    print("Using saved video from:", video_path, "with parameters from:", params_file)
+
+if not cap.isOpened():
+    print("⚠️ Error: Could not open video source.")
+    exit(1)
+
+# ====================================================
+# ROTATION CORRECTION TOGGLE
+# ----------------------------------------------------
+# Set ROTATE_VIDEO to 1 to rotate each frame by 180° (useful for correcting
+# upside‐down GoPro footage), or 0 to leave them unchanged.
+# ====================================================
+ROTATE_VIDEO = 1  # (1 = rotate 180°, 0 = no rotation)
+
+# ====================================================
+# DEPTH NORMALIZATION PARAMETERS
+# ----------------------------------------------------
+# These values define the depth (in mm) used to normalize the depth output.
+# ====================================================
+Z_TARGET = 800    # Depth corresponding to a normalized depth of 0.
+Z_MAX = 5000      # Depth corresponding to a normalized depth of 1.
+
+# ====================================================
+# GRAPH PLOTTING TOGGLES
+# ----------------------------------------------------
+# Set each flag to 1 (on) or 0 (off) to control what is plotted.
+# ====================================================
+PLOT_OFFSET_X = 1
+PLOT_OFFSET_Y = 1
+PLOT_ROTATION = 0
+PLOT_DEPTH = 0
+
+# ====================================================
+# GET VIDEO PROPERTIES (for resolution and fps)
+# ====================================================
+frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+fps = cap.get(cv2.CAP_PROP_FPS)
+if fps == 0:
+    fps = 30
+
+# ====================================================
+# TARGET CONFIGURATION
+# ----------------------------------------------------
+# Group the target values together. If "x_target" or "y_target" is None,
+# they automatically default to the center of the image.
+# ====================================================
+TARGET_CONFIG = {
+    "x_target": None,      # Defaults to center if None.
+    "y_target": 700,      # Defaults to center if None.
+    "rotation_target": 0.0,   # Desired rotation in degrees.
+    "depth_target": None      # Optional target depth.
+}
+
+if TARGET_CONFIG["x_target"] is None:
+    TARGET_CONFIG["x_target"] = frame_width // 2
+if TARGET_CONFIG["y_target"] is None:
+    TARGET_CONFIG["y_target"] = frame_height // 2
+
+# ====================================================
+# SET UP THE FIGURE FOR COMBINED DISPLAY (Video + Graph)
+# ----------------------------------------------------
+# The combined image (for live display) will be (frame_width*2 x frame_height) pixels.
+# FIGURE_SCALE allows for a smaller on-screen window.
+# ====================================================
+DPI = 100
+FIGURE_SCALE = 0.3  # Adjust as needed (e.g., 0.5 means half the computed size).
+fig_width_inches = ((frame_width * 2) / DPI) * FIGURE_SCALE
+fig_height_inches = (frame_height / DPI) * FIGURE_SCALE
+
+plt.ion()
+fig, (ax_video, ax_graph) = plt.subplots(1, 2, figsize=(fig_width_inches, fig_height_inches), dpi=DPI)
+
+dummy_img = np.zeros((frame_height, frame_width, 3), dtype=np.uint8)
+im_video = ax_video.imshow(dummy_img)
+ax_video.set_title("Video Feed")
+ax_video.axis("off")
+
+ax_graph.set_title("Normalized Pose Estimation Data")
+ax_graph.set_xlabel("Frame")
+ax_graph.set_ylabel("Normalized Values (-1 to 1)")
+ax_graph.grid(True)
+
+graph_data = {
+    "Frame": [],
+    "Offset X": [],
+    "Offset Y": [],
+    "Rotation": [],
+    "Depth (Z)": [],
+}
+
+lines = {}
+legend_labels = []
+if PLOT_OFFSET_X:
+    lines["Offset X"] = ax_graph.plot([], [], label="Offset X")[0]
+    legend_labels.append("Offset X")
+if PLOT_OFFSET_Y:
+    lines["Offset Y"] = ax_graph.plot([], [], label="Offset Y")[0]
+    legend_labels.append("Offset Y")
+if PLOT_ROTATION:
+    lines["Rotation"] = ax_graph.plot([], [], label="Rotation", linestyle="--", color="red")[0]
+    legend_labels.append("Rotation")
+if PLOT_DEPTH:
+    lines["Depth (Z)"] = ax_graph.plot([], [], label="Depth (Z)", linestyle=":", color="blue")[0]
+    legend_labels.append("Depth (Z)")
+ax_graph.legend(legend_labels)
+
+# ====================================================
+# ADD KEY PRESS EVENT TO STOP THE SCRIPT (Press "x")
+# ====================================================
+def on_key(event):
+    if event.key.lower() == "x":
+        print("x pressed. Exiting the script...")
+        plt.close(fig)
+
+fig.canvas.mpl_connect("key_press_event", on_key)
+
+# ====================================================
+# INITIALIZE THREE VIDEO WRITERS
+# ----------------------------------------------------
+# 1. output_video.mp4: Processed video feed with overlays.
+# 2. output_plot.mp4 : The graph (right subplot) only.
+# 3. output_combined.mp4: The combined figure (video feed + graph).
+# ====================================================
+fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+out_video = cv2.VideoWriter("output_video.mp4", fourcc, fps, (frame_width, frame_height))
+out_combined = cv2.VideoWriter("output_combined.mp4", fourcc, fps, (frame_width * 2, frame_height))
+out_plot = cv2.VideoWriter("output_plot.mp4", fourcc, fps, (frame_width, frame_height))
+
+# ====================================================
+# INITIALIZE CSV LOGGING FOR POSE DATA
+# ----------------------------------------------------
+csv_file = open("pose_data.csv", mode="w", newline="")
+csv_writer = csv.writer(csv_file)
+csv_writer.writerow(["Frame", "Target X", "Target Y", "Offset X", "Offset Y", "Rotation", "Depth", "QR Code Text"])
+
+# ====================================================
+# INITIALIZE THE KALMAN FILTER FOR SMOOTHING QR DETECTION
+# ====================================================
+kalman = cv2.KalmanFilter(4, 2)
+kalman.transitionMatrix = np.eye(4, dtype=np.float32)
+kalman.measurementMatrix = np.array([[1, 0, 0, 0],
+                                     [0, 1, 0, 0]], dtype=np.float32)
+kalman.processNoiseCov = np.eye(4, dtype=np.float32) * 0.01
+kalman.measurementNoiseCov = np.eye(2, dtype=np.float32) * 0.05
+kalman.errorCovPost = np.eye(4, dtype=np.float32)
+
+# ====================================================
+# LOAD CAMERA CALIBRATION PARAMETERS
+# ----------------------------------------------------
+with open(params_file, "r") as f:
+    camera_params = json.load(f)
+camera_matrix = np.array(camera_params["camera_matrix"])
+dist_coeffs = np.array(camera_params["distortion_coefficients"])
+
+# ====================================================
+# DEFINE 3D COORDINATES OF THE QR CODE CORNERS
+# ----------------------------------------------------
+qr_size = 150  # in mm
+object_points = np.array([
+    [-qr_size / 2, -qr_size / 2, 0],
+    [ qr_size / 2, -qr_size / 2, 0],
+    [ qr_size / 2,  qr_size / 2, 0],
+    [-qr_size / 2,  qr_size / 2, 0]
+], dtype=np.float32)
+
+# ====================================================
+# SETUP FOR OUTLIER REJECTION (WITH CLAMPING) & MOVING AVERAGE SMOOTHING
+# ----------------------------------------------------
+prev_qr_center = None  # Last accepted QR center (x, y)
+OUTLIER_THRESHOLD = 50  # Maximum allowed change (pixels per frame)
+
+WINDOW_SIZE = 5  # Window for moving average smoothing
+smoothed_buffer_x = []  # For x measurements
+smoothed_buffer_y = []  # For y measurements
+rotation_buffer = []    # For rotation
+depth_buffer = []       # For depth
+
+# ====================================================
+# MAIN PROCESSING LOOP
+# ====================================================
+frame_count = 0
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("✅ Video processing complete.")
+        break
+
+    frame_count += 1
+
+    # --- ROTATE FRAME IF TOGGLED ---
+    if ROTATE_VIDEO:
+        frame = cv2.rotate(frame, cv2.ROTATE_180)
+
+    # --------------------------------------------------
+    # Process the video frame.
+    # --------------------------------------------------
+    temp_frame = frame.copy()
+    # Use target values from TARGET_CONFIG.
+    x_target = TARGET_CONFIG["x_target"]
+    y_target = TARGET_CONFIG["y_target"]
+
+    cv2.drawMarker(temp_frame, (x_target, y_target), (255, 0, 255), cv2.MARKER_CROSS, 10, 2)
+    cv2.putText(temp_frame, f"Target: ({x_target}, {y_target})", (x_target + 10, y_target - 10),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 255), 2)
+
+    # --------------------------------------------------
+    # QR CODE PROCESSING & POSE ESTIMATION
+    # --------------------------------------------------
+    qr_detector = cv2.QRCodeDetector()
+    qr_code_text, points, _ = qr_detector.detectAndDecode(frame)
+    if points is not None:
+        points = points[0]
+        image_points = np.array(points, dtype=np.float32)
+        success, rvec, tvec = cv2.solvePnP(object_points, image_points, camera_matrix, dist_coeffs)
+        if success:
+            rotation_matrix, _ = cv2.Rodrigues(rvec)
+            theta_z = np.degrees(np.arctan2(rotation_matrix[1, 0], rotation_matrix[0, 0]))
+            qr_center = np.mean(image_points, axis=0).astype(int)
+
+            # --------------------------------------------------
+            # Outlier Rejection with Clamped Update.
+            # --------------------------------------------------
+            if prev_qr_center is None:
+                measurement = np.array([[qr_center[0]], [qr_center[1]]], dtype=np.float32)
+                init_state = np.array([[qr_center[0]], [qr_center[1]], [0.0], [0.0]], dtype=np.float32)
+                kalman.statePre = init_state.copy()
+                kalman.statePost = init_state.copy()
+            else:
+                delta_x = qr_center[0] - prev_qr_center[0]
+                delta_y = qr_center[1] - prev_qr_center[1]
+                if abs(delta_x) > OUTLIER_THRESHOLD:
+                    delta_x = np.sign(delta_x) * OUTLIER_THRESHOLD
+                if abs(delta_y) > OUTLIER_THRESHOLD:
+                    delta_y = np.sign(delta_y) * OUTLIER_THRESHOLD
+                measurement = np.array([[prev_qr_center[0] + delta_x],
+                                        [prev_qr_center[1] + delta_y]], dtype=np.float32)
+            kalman.correct(measurement)
+            prediction = kalman.predict()
+
+            # --------------------------------------------------
+            # Moving Average Smoothing for X and Y.
+            # --------------------------------------------------
+            x_raw = int(prediction[0, 0])
+            y_raw = int(prediction[1, 0])
+            smoothed_buffer_x.append(x_raw)
+            smoothed_buffer_y.append(y_raw)
+            if len(smoothed_buffer_x) > WINDOW_SIZE:
+                smoothed_buffer_x.pop(0)
+                smoothed_buffer_y.pop(0)
+            x_smoothed = int(np.mean(smoothed_buffer_x))
+            y_smoothed = int(np.mean(smoothed_buffer_y))
+            prev_qr_center = (x_smoothed, y_smoothed)
+
+            # Compute normalized offsets.
+            offset_x = (x_smoothed - x_target) / (frame_width / 2)
+            offset_y = (y_smoothed - y_target) / (frame_height / 2)
+            normalized_offset_x = max(-1, min(1, offset_x))
+            normalized_offset_y = max(-1, min(1, offset_y))
+
+            # --------------------------------------------------
+            # Rotation & Depth Normalization (Before Additional Smoothing).
+            # --------------------------------------------------
+            normalized_rotation = max(-1, min(1, theta_z / 90.0))
+            depth_mm = abs(float(tvec[2]))
+            normalized_depth = max(0, min(1, (depth_mm - Z_TARGET) / (Z_MAX - Z_TARGET)))
+
+            # --------------------------------------------------
+            # Additional Moving Average Smoothing for Rotation & Depth.
+            # --------------------------------------------------
+            rotation_buffer.append(normalized_rotation)
+            depth_buffer.append(normalized_depth)
+            if len(rotation_buffer) > WINDOW_SIZE:
+                rotation_buffer.pop(0)
+            if len(depth_buffer) > WINDOW_SIZE:
+                depth_buffer.pop(0)
+            smoothed_rotation = np.mean(rotation_buffer)
+            smoothed_depth = np.mean(depth_buffer)
+
+            # --------------------------------------------------
+            # Draw grouped target/pose values using multi-line overlay.
+            # --------------------------------------------------
+            grouped_text = (
+                f"Target: ({x_target}, {y_target})\n"
+                f"Offset: ({normalized_offset_x:.2f}, {normalized_offset_y:.2f})\n"
+                f"Rotation: {smoothed_rotation:.2f} (target {TARGET_CONFIG['rotation_target']:.2f})\n"
+                f"Depth: {smoothed_depth:.2f}"
+            )
+            putTextMultiLine(temp_frame, grouped_text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+
+            # --------------------------------------------------
+            # Also overlay the QR center coordinates.
+            # --------------------------------------------------
+            cv2.putText(temp_frame, f"QR Center: ({x_smoothed}, {y_smoothed})", 
+                        (x_smoothed + 10, y_smoothed - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
+            # --------------------------------------------------
+            # Log data to CSV.
+            # --------------------------------------------------
+            csv_writer.writerow([frame_count, x_target, y_target,
+                                 f"{normalized_offset_x:.2f}",
+                                 f"{normalized_offset_y:.2f}",
+                                 f"{smoothed_rotation:.2f}",
+                                 f"{smoothed_depth:.2f}",
+                                 qr_code_text])
+            
+            # Update graph data.
+            graph_data["Frame"].append(frame_count)
+            if PLOT_OFFSET_X:
+                graph_data["Offset X"].append(normalized_offset_x)
+            if PLOT_OFFSET_Y:
+                graph_data["Offset Y"].append(normalized_offset_y)
+            if PLOT_ROTATION:
+                graph_data["Rotation"].append(smoothed_rotation)
+            if PLOT_DEPTH:
+                graph_data["Depth (Z)"].append(smoothed_depth)
+            for key, line in lines.items():
+                line.set_data(graph_data["Frame"], graph_data[key])
+            ax_graph.relim()
+            ax_graph.autoscale_view()
+    
+    # --------------------------------------------------
+    # Save the processed video feed output.
+    out_video.write(temp_frame)
+    
+    # --------------------------------------------------
+    # Update the combined figure.
+    frame_rgb = cv2.cvtColor(temp_frame, cv2.COLOR_BGR2RGB)
+    im_video.set_data(frame_rgb)
+    
+    fig.canvas.draw()
+    if hasattr(fig.canvas, "tostring_rgb"):
+        try:
+            combined_img = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
+            combined_img = combined_img.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+        except Exception as e:
+            print("Error with tostring_rgb:", e)
+            rgba = np.asarray(fig.canvas.buffer_rgba())
+            combined_img = cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB)
+    else:
+        rgba = np.asarray(fig.canvas.buffer_rgba())
+        combined_img = cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB)
+    
+    # Resize the combined image to ensure its resolution is (frame_width*2, frame_height).
+    combined_img = cv2.resize(combined_img, (frame_width * 2, frame_height))
+    out_combined.write(cv2.cvtColor(combined_img, cv2.COLOR_RGB2BGR))
+    
+    # --------------------------------------------------
+    # Crop and save the graph (right subplot) from the combined image.
+    pos = ax_graph.get_position()  # Bbox in relative coordinates.
+    fig_width, fig_height = fig.canvas.get_width_height()
+    x0 = int(pos.xmin * fig_width)
+    x1 = int(pos.xmax * fig_width)
+    y0 = int((1 - pos.ymax) * fig_height)
+    y1 = int((1 - pos.ymin) * fig_height)
+    plot_img = combined_img[y0:y1, x0:x1, :]
+    plot_img = cv2.resize(plot_img, (frame_width, frame_height))
+    out_plot.write(cv2.cvtColor(plot_img, cv2.COLOR_RGB2BGR))
+    
+    fig.canvas.draw_idle()
+    plt.pause(0.001)
+    if not plt.fignum_exists(fig.number):
+        break
+
+# --------------------------------------------------
+# CLEANUP: Release resources and close windows.
+cap.release()
+out_video.release()
+out_combined.release()
+out_plot.release()
+csv_file.close()
+plt.ioff()
+plt.show()
